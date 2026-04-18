@@ -1,78 +1,174 @@
-function  phase = MSK_demodulate(baseband_signal,Fs,transmitter)
-keys = ["NLK", "NML", "NAA"];
-vals = [200,   200, 200]; %symbol frequency (baud rate)
-ft = dictionary(keys,vals);
-f = ft(transmitter);
+function [z_rot, phi_0, phi_1, phi1_t, z_msk, aI_t, aQ_t, t1] = MSK_demodulate(baseband_signal, Fs, transmitter)
+%MSK_DEMODULATE Gross-style MSK demodulation using blockwise trapz integrals.
+%
+% Inputs
+%   baseband_signal : complex baseband signal
+%   Fs              : sample rate [Hz]
+%   transmitter     : "NLK", "NML", or "NAA"
+%
+% Outputs
+%   z_rot           : complex signal after MSK removal
+%   phi_0           : dense carrier phase estimate
+%   phi_1           : dense MSK phase estimate
+%   phi1_t          : piecewise-constant phi1 used in reconstruction
+%   z_msk           : reconstructed MSK signal
+%   aI_t, aQ_t      : piecewise-constant I/Q symbol sequences
+%   t1              : global symbol-clock offset [s]
 
-T = 1/f;
-t = (0:numel(baseband_signal)-1).'/Fs;
-f_off = 1/(2*T); % MSK tone offsets
+    % -----------------------------
+    % Transmitter baud rate
+    % -----------------------------
+    keys = ["NLK", "NML", "NAA"];
+    vals = [200,   200,   200];
+    ft = dictionary(keys, vals);
+    baud = ft(transmitter);
 
-%% Estimate the upper/lower tone, carrier, and MSK phases
-% mix to MSK sidebands
-z_plus  = baseband_signal.^2 .* exp(-1j*2*pi*(+f_off)*t);
-z_minus = baseband_signal.^2 .* exp(-1j*2*pi*(-f_off)*t);
+    T = 1 / baud;
+    N = numel(baseband_signal);
+    t = (0:N-1).' / Fs;
+    % -----------------------------
+    % Estimate phi+ and phi-
+    % -----------------------------
+    f_off = 1 / (2*T);
 
-%average signal across symbol periods for phase estimate
-estimator_window = floor(2*T*Fs);
-phi_plus  = unwrap(angle(movmean(z_plus, estimator_window)));
-phi_minus = unwrap(angle(movmean(z_minus, estimator_window)));
+    z2 = baseband_signal.^2;
+    z_plus  = z2 .* exp(-1j * 2*pi * (+f_off) * t);
+    z_minus = z2 .* exp(-1j * 2*pi * (-f_off) * t);
 
-phi_0 = (phi_plus + phi_minus) / 4;
-phi_1 = (phi_plus - phi_minus) / 4;
-%% Combine carrier and MSK phase estimates into MSK signal and remove from baseband signal
-%estimate the symbol-clock phase offset t1
-%phi_1 is assumed constant across the estimator window by Gross
-%Because I don't want to do a piecewise t1 estimate for each window,
-%I am assuming it constant across the whole signal. May be bad. Sue me.
-t1 = mod(-4*T*mean(phi_1)/(2*pi), 2*T);
+    estimator_window = max(1, round(2*T*Fs));
 
-%%% estimate I/Q amplitudes
-z_est = baseband_signal .* exp(-1j*phi_0); % rough estimate of carrier signal
+    phi_plus  = unwrap(angle(movmean(z_plus,  estimator_window)));
+    phi_minus = unwrap(angle(movmean(z_minus, estimator_window)));
 
-%I/Q estimator integral arguments
-I_sig = real(z_est) .* cos(pi*t/(2*T) + phi_1);
-Q_sig = imag(z_est) .* sin(pi*t/(2*T) + phi_1);
+    phi_0 = (phi_plus + phi_minus) / 4;
+    phi_1 = (phi_plus - phi_minus) / 4;
 
-%integrate in each period with convolution
-win_len = round(2*T*Fs); %window length
-w = ones(win_len,1); %window
+    % -----------------------------
+    % Global clock offset from robust phi1
+    % -----------------------------
+    phi1_const = median(phi_1, 'omitnan');
+    t1 = mod(-(2*T/pi) * phi1_const, 2*T);
+    carrier_arg = pi * t / (2*T);
 
-I_est = conv(I_sig,w,'same');
-Q_est = conv(Q_sig,w,'same');
+    % Use robust scalar phi0 for I/Q estimation
+    phi0_const = median(phi_0, 'omitnan');
+    z_est = baseband_signal .* exp(-1j * phi0_const);
 
-%grab I_est and Q_est at their corresponding bit periods
+    % -----------------------------
+    % Block indexing on 2T grid
+    % -----------------------------
+    step = round(2*T*Fs);         % samples per 2T block
+    i_offset = round(T*Fs);       % I branch offset by T
+    n0 = round(t1*Fs);            % sample offset of symbol clock
 
-n0 = round(t1*Fs); %index of first full MSK bit in time sequence
-step = round(2*T*Fs); %number of indices between two I/Q periods
+    idx = (1:N).';
+    block_id = floor((idx - n0) / step) + 1;
+    valid = block_id >= 1;
 
-%indices where I and Q should be evaluated at based on Gross integrals
-idx_I = n0 + round(T*Fs) : step : length(baseband_signal);
-idx_Q = n0 : step: length(baseband_signal);
+    % Blockwise phi1 estimate (troublshooting)
+    phi1_block = accumarray(block_id(valid), phi_1(valid), [], @median);
+    nBlocks = numel(phi1_block);
 
-aI = sign(I_est(idx_I)); % +1 positive, -1 negative 
-aQ = sign(Q_est(idx_Q));
+    % -----------------------------
+    % Build piecewise phi1_t
+    % -----------------------------
+    phi1_t = phi_1;
+    % phi1_t = zeros(N,1);
+    % for m = 1:nBlocks
+    %     q1 = n0 + (m-1)*step + 1;
+    %     if q1 > N
+    %         break
+    %     end
+    %     q2 = min(q1 + step - 1, N);
+    %     phi1_t(q1:q2) = phi1_block(m);
+    % end
+    % 
+    % % Fill leading region before first valid block
+    % first_assigned = find(phi1_t ~= 0, 1, 'first');
+    % if ~isempty(first_assigned) && first_assigned > 1
+    %     phi1_t(1:first_assigned-1) = phi1_t(first_assigned);
+    % elseif isempty(first_assigned)
+    %     error('phi1_t was never assigned.');
+    % end
 
-%full I/Q arrays for all sample points in time
-aI_t = zeros(size(baseband_signal));
-aQ_t = zeros(size(baseband_signal));
+    % -----------------------------
+    % Explicit block integrals for I/Q
+    % -----------------------------
+    aQ = nan(nBlocks,1);
+    aI = nan(nBlocks,1);
 
-for k = 1:length(idx_I)
-    i1 = idx_I(k);
-    i2 = min(i1 + step - 1, length(baseband_signal));
-    aI_t(i1:i2) = aI(k);
+    for m = 1:nBlocks
+        % ----- Q block
+        q1 = n0 + (m-1)*step + 1;
+        if q1 <= N
+            q2 = min(q1 + step - 1, N);
+            idxQ = q1:q2;
+
+            thetaQ = carrier_arg(idxQ) + phi1_t(idxQ);
+            valQ = (1/T) * trapz(t(idxQ), imag(z_est(idxQ)) .* sin(thetaQ));
+            aQ(m) = sign(valQ);
+            if aQ(m) == 0
+                aQ(m) = 1;
+            end
+        end
+
+        % ----- I block
+        i1 = n0 + i_offset + (m-1)*step + 1;
+        if i1 <= N
+            i2 = min(i1 + step - 1, N);
+            idxI = i1:i2;
+
+            thetaI = carrier_arg(idxI) + phi1_t(idxI);
+            valI = (1/T) * trapz(t(idxI), real(z_est(idxI)) .* cos(thetaI));
+            aI(m) = sign(valI);
+            if aI(m) == 0
+                aI(m) = 1;
+            end
+        end
+    end
+
+    % -----------------------------
+    % Expand I/Q sequences to full time vectors
+    % -----------------------------
+    aQ_t = zeros(N,1);
+    aI_t = zeros(N,1);
+
+    for m = 1:nBlocks
+        % Q fill
+        q1 = n0 + (m-1)*step + 1;
+        if q1 <= N && ~isnan(aQ(m))
+            q2 = min(q1 + step - 1, N);
+            aQ_t(q1:q2) = aQ(m);
+        end
+
+        % I fill
+        i1 = n0 + i_offset + (m-1)*step + 1;
+        if i1 <= N && ~isnan(aI(m))
+            i2 = min(i1 + step - 1, N);
+            aI_t(i1:i2) = aI(m);
+        end
+    end
+
+    % Fill any leading/trailing zeros from nearest assigned values
+    q_valid = find(aQ_t ~= 0);
+    if isempty(q_valid)
+        error('aQ_t was never assigned.');
+    end
+    aQ_t(1:q_valid(1)-1) = aQ_t(q_valid(1));
+    aQ_t(q_valid(end)+1:end) = aQ_t(q_valid(end));
+
+    i_valid = find(aI_t ~= 0);
+    if isempty(i_valid)
+        error('aI_t was never assigned.');
+    end
+    aI_t(1:i_valid(1)-1) = aI_t(i_valid(1));
+    aI_t(i_valid(end)+1:end) = aI_t(i_valid(end));
+
+    % -----------------------------
+    % Reconstruct MSK and remove it
+    % -----------------------------
+    theta = carrier_arg + phi1_t;
+    z_msk = aI_t .* cos(theta) - 1j * aQ_t .* sin(theta);
+
+    z_rot = baseband_signal ./ z_msk;
 end
-
-for k = 1:length(idx_Q)
-    i1 = idx_Q(k);
-    i2 = min(i1 + step - 1, length(baseband_signal));
-    aQ_t(i1:i2) = aQ(k);
-end
-
-z_msk = aI*cos(pi*t/(2*T)+phi_1)-1j*aQ*sin(pi*t/(2*T)+phi_1);
-
-%% Mix down the MSK signal from the baseband_signal
-% THIS STILL NEEDS TO BE FILTERED down to slowly varying signals.
-phase = angle(baseband_signal ./ z_msk);
-end
-
