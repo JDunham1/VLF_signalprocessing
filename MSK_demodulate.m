@@ -1,4 +1,4 @@
-function [z_rot, phi_0, phi_1, phi1_t, z_msk, aI_t, aQ_t, t1] = MSK_demodulate(baseband_signal, Fs, transmitter)
+function [z_rot, phi_0, phi_1, phi1_t, z_est, z_msk, valI_all, valQ_all, aI_t, aQ_t, t1] = MSK_demodulate(baseband_signal, Fs, transmitter)
 %MSK_DEMODULATE Gross-style MSK demodulation using blockwise trapz integrals.
 %
 % Inputs
@@ -35,10 +35,13 @@ function [z_rot, phi_0, phi_1, phi1_t, z_msk, aI_t, aQ_t, t1] = MSK_demodulate(b
     z_plus  = z2 .* exp(-1j * 2*pi * (+f_off) * t);
     z_minus = z2 .* exp(-1j * 2*pi * (-f_off) * t);
 
-    estimator_window = max(1, round(2*T*Fs));
 
-    phi_plus  = unwrap(angle(movmean(z_plus,  estimator_window)));
-    phi_minus = unwrap(angle(movmean(z_minus, estimator_window)));
+    a = 0.75*T;%time interval 
+    estimator_window = max(1, round(a*Fs));
+    dt = 1/Fs;
+
+    phi_plus  = unwrap(angle(dt*filter(ones(estimator_window,1),1,z_minus)));
+    phi_minus = unwrap(angle(dt*filter(ones(estimator_window,1),1,z_plus)));
 
     phi_0 = (phi_plus + phi_minus) / 4;
     phi_1 = (phi_plus - phi_minus) / 4;
@@ -51,8 +54,7 @@ function [z_rot, phi_0, phi_1, phi1_t, z_msk, aI_t, aQ_t, t1] = MSK_demodulate(b
     carrier_arg = pi * t / (2*T);
 
     % Use robust scalar phi0 for I/Q estimation
-    phi0_const = median(phi_0, 'omitnan');
-    z_est = baseband_signal .* exp(-1j * phi0_const);
+    z_est = baseband_signal .* exp(-1j * phi_0);
 
     % -----------------------------
     % Block indexing on 2T grid
@@ -82,19 +84,21 @@ function [z_rot, phi_0, phi_1, phi1_t, z_msk, aI_t, aQ_t, t1] = MSK_demodulate(b
     %     q2 = min(q1 + step - 1, N);
     %     phi1_t(q1:q2) = phi1_block(m);
     % end
-    % 
-    % % Fill leading region before first valid block
-    % first_assigned = find(phi1_t ~= 0, 1, 'first');
-    % if ~isempty(first_assigned) && first_assigned > 1
-    %     phi1_t(1:first_assigned-1) = phi1_t(first_assigned);
-    % elseif isempty(first_assigned)
-    %     error('phi1_t was never assigned.');
-    % end
+
+    % Fill leading region before first valid block
+    first_assigned = find(phi1_t ~= 0, 1, 'first');
+    if ~isempty(first_assigned) && first_assigned > 1
+        phi1_t(1:first_assigned-1) = phi1_t(first_assigned);
+    elseif isempty(first_assigned)
+        error('phi1_t was never assigned.');
+    end
 
     % -----------------------------
     % Explicit block integrals for I/Q
     % -----------------------------
+    valQ_all = nan(nBlocks,1);
     aQ = nan(nBlocks,1);
+    valI_all = nan(nBlocks,1);
     aI = nan(nBlocks,1);
 
     for m = 1:nBlocks
@@ -106,6 +110,7 @@ function [z_rot, phi_0, phi_1, phi1_t, z_msk, aI_t, aQ_t, t1] = MSK_demodulate(b
 
             thetaQ = carrier_arg(idxQ) + phi1_t(idxQ);
             valQ = (1/T) * trapz(t(idxQ), imag(z_est(idxQ)) .* sin(thetaQ));
+            valQ_all(m) = valQ;
             aQ(m) = sign(valQ);
             if aQ(m) == 0
                 aQ(m) = 1;
@@ -120,6 +125,7 @@ function [z_rot, phi_0, phi_1, phi1_t, z_msk, aI_t, aQ_t, t1] = MSK_demodulate(b
 
             thetaI = carrier_arg(idxI) + phi1_t(idxI);
             valI = (1/T) * trapz(t(idxI), real(z_est(idxI)) .* cos(thetaI));
+            valI_all(m) = valI;
             aI(m) = sign(valI);
             if aI(m) == 0
                 aI(m) = 1;
@@ -167,8 +173,17 @@ function [z_rot, phi_0, phi_1, phi1_t, z_msk, aI_t, aQ_t, t1] = MSK_demodulate(b
     % -----------------------------
     % Reconstruct MSK and remove it
     % -----------------------------
-    theta = carrier_arg + phi1_t;
-    z_msk = aI_t .* cos(theta) - 1j * aQ_t .* sin(theta);
+    b_t = ones(size(aI_t));
+    b_t(aI_t==aQ_t) = -1;
+
+    theta_t = zeros(size(aI_t));
+    theta_t(aI_t == -1) = pi;
+
+    phi_msk = theta_t + b_t.*(pi*t/2/T+phi_1) ;
+
+    z_msk = exp(1j*phi_msk);
+
+    % z_msk = (aI_t .* cos(theta) - 1j * aQ_t .* sin(theta))*e;
 
     z_rot = baseband_signal ./ z_msk;
 end
